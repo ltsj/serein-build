@@ -1,0 +1,247 @@
+name: Release Serein
+
+# ltsj/serein 私有源仓 push main 时由 ReleaseHook 传入 40 位 commit SHA。
+# 按 Trove 风格：版本检测 + tag 幂等 + 版本化 Release，每个 SHA 只发一次。
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Full SHA of the ltsj/serein commit to build (blank = current main HEAD)'
+        required: false
+        type: string
+
+permissions: {}
+concurrency:
+  group: serein-release-${{ github.event.repository.name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'ltsj/serein-build' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ready: ${{ steps.version.outputs.ready }}
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      short: ${{ steps.version.outputs.short }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Validate requested commit
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.commit || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$REQUESTED" && ! "$REQUESTED" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'commit must be a full 40-character SHA' >&2
+            exit 1
+          fi
+
+      - name: Check out private main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ltsj/serein
+          ref: ${{ inputs.commit || 'refs/heads/main' }}
+          ssh-key: ${{ secrets.SEREIN_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          show-progress: false
+
+      - name: Read version and tag
+        id: version
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.commit || '' }}
+        run: |
+          set -euo pipefail
+          declared=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' Cargo.toml)
+          [[ $(wc -l <<< "$declared") == 1 && "$declared" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo 'Cargo.toml must declare one plain MAJOR.MINOR.PATCH version' >&2
+            exit 1
+          }
+          commit=$(git rev-parse HEAD)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          if [[ -n "$REQUESTED" && "$commit" != "$REQUESTED" ]]; then
+            echo "Fetched $commit but $REQUESTED was requested" >&2
+            exit 1
+          fi
+          short=${commit:0:7}
+          tag="v$declared-g$short"
+          # 同一 commit 只发一次：重放 dispatch 直接跳过，绝不覆盖 Release。
+          if git ls-remote --exit-code --tags https://github.com/ltsj/serein-build.git "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "Release for $commit already exists ($tag); nothing to build."
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo 'ready=true'
+            echo "version=$declared"
+            echo "commit=$commit"
+            echo "short=$short"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out private source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ltsj/serein
+          ref: ${{ needs.prepare.outputs.commit }}
+          ssh-key: ${{ secrets.SEREIN_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          show-progress: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Build server and plugin
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p serein-server
+          cargo build --locked --release --manifest-path plugins/guangya/Cargo.toml --target-dir plugin-target
+
+      - name: Stage artifact
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHORT: ${{ needs.prepare.outputs.short }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/serein-server dist/
+          cp plugin-target/release/serein-guangya-plugin dist/
+          (cd dist && sha256sum serein-server serein-guangya-plugin > SHA256SUMS.txt)
+          tar -czf "Serein-v$VERSION-g$SHORT-linux-x64.tar.gz" -C dist .
+          printf '%s\n' '${{ needs.prepare.outputs.commit }}' > source-commit.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-x64
+          path: |
+            Serein-v*-linux-x64.tar.gz
+            source-commit.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out private source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ltsj/serein
+          ref: ${{ needs.prepare.outputs.commit }}
+          ssh-key: ${{ secrets.SEREIN_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          show-progress: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Build server and plugin
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p serein-server
+          cargo build --locked --release --manifest-path plugins/guangya/Cargo.toml --target-dir plugin-target
+
+      - name: Stage artifact
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHORT: ${{ needs.prepare.outputs.short }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/serein-server.exe dist/
+          cp plugin-target/release/serein-guangya-plugin.exe dist/
+          (cd dist && sha256sum serein-server.exe serein-guangya-plugin.exe > SHA256SUMS.txt)
+          tar -czf "Serein-v$VERSION-g$SHORT-windows-x64.tar.gz" -C dist .
+          printf '%s\n' '${{ needs.prepare.outputs.commit }}' > source-commit.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-x64
+          path: |
+            Serein-v*-windows-x64.tar.gz
+            source-commit.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [prepare, linux, windows]
+    if: needs.prepare.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-x64
+          path: incoming/linux
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-x64
+          path: incoming/windows
+
+      - name: Verify source commits and stage release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for kind in linux windows; do
+            actual=$(head -n 1 "incoming/$kind/source-commit.txt")
+            [[ "$actual" == "$COMMIT" ]] || {
+              echo "Source commit mismatch in $kind artifact: $actual" >&2
+              exit 1
+            }
+          done
+          mkdir -p dist
+          cp incoming/linux/Serein-v*-linux-x64.tar.gz dist/
+          cp incoming/windows/Serein-v*-windows-x64.tar.gz dist/
+          (cd dist && sha256sum ./*.tar.gz | sed 's/  \.\//  /' > SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite it." >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$TAG"; then
+            echo "Public tag $TAG already exists; refusing to reuse it." >&2
+            exit 1
+          else
+            status=$?
+            test "$status" -eq 2
+          fi
+
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHORT: ${{ needs.prepare.outputs.short }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          printf 'Serein %s for Linux x64 and Windows x64.\n\nSource commit: `%s`\nRelease tag: `%s`\n' \
+            "$VERSION" "$SOURCE_COMMIT" "$TAG" > release-notes.md
+          gh release create "$TAG" dist/Serein-v*.tar.gz dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "Serein $VERSION (g$SHORT)" --notes-file release-notes.md
