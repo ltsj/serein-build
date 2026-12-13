@@ -1,7 +1,7 @@
 name: Release Serein
 
 # ltsj/serein 私有源仓 push main 时由 ReleaseHook 传入 40 位 commit SHA。
-# 按 Trove 风格：版本检测 + tag 幂等 + 版本化 Release，每个 SHA 只发一次。
+# 构建包不公开 Release，直接推 Telegram。
 
 on:
   workflow_dispatch:
@@ -26,7 +26,6 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       commit: ${{ steps.version.outputs.commit }}
       short: ${{ steps.version.outputs.short }}
-      tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Validate requested commit
         shell: bash
@@ -67,19 +66,11 @@ jobs:
             exit 1
           fi
           short=${commit:0:7}
-          tag="v$declared-g$short"
-          # 同一 commit 只发一次：重放 dispatch 直接跳过，绝不覆盖 Release。
-          if git ls-remote --exit-code --tags https://github.com/ltsj/serein-build.git "refs/tags/$tag" >/dev/null 2>&1; then
-            echo "Release for $commit already exists ($tag); nothing to build."
-            echo 'ready=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           {
             echo 'ready=true'
             echo "version=$declared"
             echo "commit=$commit"
             echo "short=$short"
-            echo "tag=$tag"
           } >> "$GITHUB_OUTPUT"
 
   linux:
@@ -183,14 +174,13 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  publish:
+  deliver:
     needs: [prepare, linux, windows]
     if: needs.prepare.outputs.ready == 'true'
     runs-on: ubuntu-latest
     environment: release
     timeout-minutes: 10
-    permissions:
-      contents: write
+    permissions: {}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -201,11 +191,9 @@ jobs:
           name: windows-x64
           path: incoming/windows
 
-      - name: Verify source commits and stage release
+      - name: Verify source commits and stage final files
         env:
-          GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ needs.prepare.outputs.commit }}
-          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           for kind in linux windows; do
@@ -218,30 +206,50 @@ jobs:
           mkdir -p dist
           cp incoming/linux/Serein-v*-linux-x64.tar.gz dist/
           cp incoming/windows/Serein-v*-windows-x64.tar.gz dist/
-          (cd dist && sha256sum ./*.tar.gz | sed 's/  \.\//  /' > SHA256SUMS.txt)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; refusing to overwrite it." >&2
-            exit 1
-          fi
-          if git ls-remote --exit-code "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$TAG"; then
-            echo "Public tag $TAG already exists; refusing to reuse it." >&2
-            exit 1
-          else
-            status=$?
-            test "$status" -eq 2
-          fi
 
-      - name: Publish versioned release
+      - name: Send files to Telegram
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
           VERSION: ${{ needs.prepare.outputs.version }}
           SHORT: ${{ needs.prepare.outputs.short }}
-          SOURCE_COMMIT: ${{ needs.prepare.outputs.commit }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
         run: |
           set -euo pipefail
-          printf 'Serein %s for Linux x64 and Windows x64.\n\nSource commit: `%s`\nRelease tag: `%s`\n' \
-            "$VERSION" "$SOURCE_COMMIT" "$TAG" > release-notes.md
-          gh release create "$TAG" dist/Serein-v*.tar.gz dist/SHA256SUMS.txt \
-            --target "$GITHUB_SHA" --title "Serein $VERSION (g$SHORT)" --notes-file release-notes.md
+          : "${BOT_TOKEN:?Missing TELEGRAM_BOT_TOKEN}" "${CHAT_ID:?Missing TELEGRAM_CHAT_ID}"
+          send_merged() {
+            local caption="$1"
+            shift
+            local files=("$@")
+            local file_ids=() message_ids=()
+            local response file_id message_id file
+            for file in "${files[@]}"; do
+              response=$(curl -sS --max-time 180 -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument" \
+                -F "chat_id=$CHAT_ID" -F "document=@$file")
+              file_id=$(jq -r '.result.document.file_id' <<< "$response")
+              message_id=$(jq -r '.result.message_id' <<< "$response")
+              test -n "$file_id" && test -n "$message_id"
+              file_ids+=("$file_id")
+              message_ids+=("$message_id")
+            done
+            for message_id in "${message_ids[@]}"; do
+              jq -n --arg chat_id "$CHAT_ID" --argjson message_id "$message_id" \
+                '{chat_id:$chat_id,message_id:$message_id}' > delete.json
+              curl -fsS -X POST "https://api.telegram.org/bot${BOT_TOKEN}/deleteMessage" \
+                -H 'Content-Type: application/json' --data-binary @delete.json >/dev/null
+            done
+            local ids_json media
+            ids_json=$(printf '%s\n' "${file_ids[@]}" | jq -R . | jq -s .)
+            media=$(jq -nc --argjson ids "$ids_json" --arg caption "$caption" \
+              '[$ids[] | {type:"document",media:.}] | .[-1].caption=$caption | .[-1].parse_mode="HTML"')
+            jq -n --arg chat_id "$CHAT_ID" --argjson media "$media" \
+              '{chat_id:$chat_id,media:$media}' > payload.json
+            curl -fsS -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMediaGroup" \
+              -H 'Content-Type: application/json' --data-binary @payload.json >/dev/null
+          }
+          caption=$(printf '<b>%s</b>\nCommit: %s\nFiles: 1 Linux tar.gz, 1 Windows tar.gz\n\n<b>%s</b>\n提交记录：%s\n文件：1 个 Linux tar.gz、1 个 Windows tar.gz' \
+            "Serein $VERSION (g$SHORT) · Release" "${COMMIT:0:7}" \
+            "Serein $VERSION (g$SHORT) · 正式版" "${COMMIT:0:7}")
+          files=(dist/*.tar.gz)
+          test "${#files[@]}" -eq 2
+          send_merged "$caption" "${files[@]}"
