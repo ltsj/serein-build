@@ -247,7 +247,7 @@ jobs:
             curl -fsS -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMediaGroup" \
               -H 'Content-Type: application/json' --data-binary @payload.json >/dev/null
           }
-          caption=$(printf '<b>%s</b>\nCommit: %s\nFiles: 1 Linux tar.gz, 1 Windows tar.gz\n\n<b>%s</b>\n提交记录：%s\n文件：1 个 Linux tar.gz、1 个 Windows tar.gz' \
+          caption=$(printf '<b>%s</b>\nCommit: %s\nFiles: 1 Linux tar.gz, 1 Windows tar.gz\n\n<b>%s</b>\n提交记录：%s\n文件：1 个 Linux tar.gz、1 个 Windows tar.gz\n#Serein' \
             "Serein $VERSION (g$SHORT) · Release" "${COMMIT:0:7}" \
             "Serein $VERSION (g$SHORT) · 正式版" "${COMMIT:0:7}")
           files=(dist/*.tar.gz)
